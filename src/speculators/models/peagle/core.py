@@ -10,6 +10,7 @@ from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.losses import LossConfig, resolve_loss_config
 from speculators.model import SpeculatorModel
 from speculators.models.eagle3.core import Eagle3DraftModel
+from speculators.models.mla import configure_mla
 from speculators.models.peagle.attention import create_peagle_mask_mod
 from speculators.models.peagle.config import PEagleSpeculatorConfig
 from speculators.models.peagle.data import generate_cod_sample_indices
@@ -329,6 +330,7 @@ class PEagleDraftModel(Eagle3DraftModel):
             trust_remote_code=kwargs.get("trust_remote_code", False),
         )
 
+        configure_mla(verifier_config, **kwargs)
         verifier_config._attn_implementation = kwargs.get(  # noqa: SLF001
             "draft_attn_impl", "simple_flex_attention"
         )

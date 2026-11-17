@@ -19,8 +19,10 @@ from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from hs_connectors import HiddenStatesBackend
 from speculators.model import SpeculatorModel
+from speculators.models.draft_config import transformer_config_from_dict
 from speculators.models.eagle3.data import shift_batch
 from speculators.models.eagle3.rotary_partial import install_partial_neox_rotary
+from speculators.models.mla import all_layers_use_mla
 from speculators.models.mtp.data import shift_batch_mtp
 from speculators.models.utils import (
     get_verifier_config,
@@ -383,8 +385,7 @@ def load_draft_transformer_layer_config(
             "eagle3/peagle, 'qwen3' for dflash); none was found in the config "
             f"loaded from '{draft_config}'."
         )
-    config_class: type[PretrainedConfig] = type(AutoConfig.for_model(model_type))
-    draft_config_obj = config_class.from_dict(config_dict)
+    draft_config_obj = transformer_config_from_dict(config_dict)
 
     verifier_config = get_verifier_config(
         verifier_name_or_path,
@@ -814,7 +815,12 @@ def main(cfg: TrainConfig):  # noqa: C901
             raise ValueError("Xing4 DSpark requires --sp-size 1")
         layer_config = draft_model.config.transformer_layer_config
         q_heads = layer_config.num_attention_heads
-        kv_heads = layer_config.num_key_value_heads
+        # MLA expands the latent to one KV head per query head before exchange.
+        kv_heads = (
+            q_heads
+            if all_layers_use_mla(layer_config)
+            else layer_config.num_key_value_heads
+        )
         if q_heads % sp_size:
             raise ValueError(f"{q_heads} query heads must be divisible by --sp-size")
         if max(kv_heads, sp_size) % min(kv_heads, sp_size):

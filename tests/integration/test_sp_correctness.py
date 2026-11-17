@@ -171,7 +171,7 @@ def check_gradient_equivalence(sp_size, rank, device):
     return q_max < tolerance
 
 
-def check_dspark_training(device, *, fsdp=False):
+def check_dspark_training(device, *, fsdp=False, mla_swa=False):
     """Compare one optimizer update with the unsharded packed training step."""
     from speculators.losses import resolve_loss_config
     from speculators.train import distributed
@@ -179,7 +179,20 @@ def check_dspark_training(device, *, fsdp=False):
 
     sp_size = distributed.get_sp_size()
     rank = distributed.get_sp_rank()
-    model = make_contract_model("dspark", sample_from_anchor=True)
+    options = {}
+    if mla_swa:
+        options = {
+            "use_mla": True,
+            "mla_v_head_dim": 6,
+            "use_sliding_window": True,
+            "sliding_window": 8,
+            "layer_types": ["sliding_attention"],
+        }
+    model = make_contract_model("dspark", sample_from_anchor=True, **options)
+    if mla_swa:
+        assert model.layers[0].self_attn.sliding_window == 8
+        assert model.uses_sliding_window_attn
+        assert not model.uses_full_attn
     # The fixture uses eager attention. Install the packed attention path.
     from torch.nn.attention.flex_attention import create_block_mask
 
@@ -187,7 +200,9 @@ def check_dspark_training(device, *, fsdp=False):
     model._create_mask_fn = create_block_mask
     model.config.transformer_layer_config._attn_implementation = "simple_flex_attention"
     model = model.to(device)
-    reference = make_contract_model("dspark", sample_from_anchor=True).to(device)
+    reference = make_contract_model("dspark", sample_from_anchor=True, **options).to(
+        device
+    )
     torch.manual_seed(32)
     seq_len = 128
     batch = {
@@ -211,12 +226,17 @@ def check_dspark_training(device, *, fsdp=False):
     if device.type == "npu":
         torch.get_device_module("npu").manual_seed(44)
     torch.manual_seed(44)
-    distributed._sp_size = 1
-    ref_opt = torch.optim.SGD(reference.parameters(), lr=0.1)
-    _, expected_loss, _ = reference(**batch, **loss_kwargs)
-    expected_loss.backward()
-    ref_opt.step()
-    distributed._sp_size = sp_size
+    from unittest.mock import patch
+
+    # The unsharded reference must start at context offset zero on every rank.
+    with (
+        patch.object(distributed, "_sp_size", 1),
+        patch.object(distributed, "_sp_rank", 0),
+    ):
+        ref_opt = torch.optim.SGD(reference.parameters(), lr=0.1)
+        _, expected_loss, _ = reference(**batch, **loss_kwargs)
+        expected_loss.backward()
+        ref_opt.step()
 
     if fsdp:
         distributed.apply_fully_sharded(model, param_dtype=torch.float32)
@@ -272,6 +292,7 @@ def main():
             check_attention_equivalence(world_size, rank, device),
             check_gradient_equivalence(world_size, rank, device),
             check_dspark_training(device),
+            check_dspark_training(device, mla_swa=True),
         )
         if accelerator is not None and os.environ.get("SPECULATORS_SP_TEST_FSDP"):
             check_dspark_training(device, fsdp=True)

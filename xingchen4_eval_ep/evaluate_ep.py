@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Pure PyTorch/HCCL expert-parallel DSpark offline evaluator."""
 
+# Delay accelerator imports until execution and use the evaluator's internal hooks.
+# ruff: noqa: PLC0415, SLF001
 from __future__ import annotations
 
 import argparse
@@ -10,8 +12,10 @@ import logging
 import os
 import sys
 from pathlib import Path
-from types import ModuleType
+from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from types import ModuleType
 
 MODULE_DIR = Path(__file__).resolve().parent
 if str(MODULE_DIR) not in sys.path:
@@ -28,12 +32,11 @@ from parallel_state import (  # noqa: E402
     initialize_expert_parallel,
 )
 
-
 LOGGER = logging.getLogger("dspark_pytorch_ep_eval")
 
 
 def _load_legacy_evaluator() -> ModuleType:
-    path = MODULE_DIR.parent / "dspark_offline_eval.py"
+    path = MODULE_DIR.parent / "scripts" / "evaluate" / "dspark_offline_eval.py"
     spec = importlib.util.spec_from_file_location(
         "dspark_offline_eval_readonly_for_ep",
         path,
@@ -86,38 +89,13 @@ def _load_draft(
     args: argparse.Namespace,
     context: ExpertParallelContext,
 ):
-    from speculators.models.dspark.core import DSparkDraftModel
-
-    config = DSparkDraftModel.config_class.from_pretrained(args.draft_model)
-    config.transformer_layer_config._attn_implementation = args.draft_attn_impl
-
-    verifier = getattr(getattr(config, "speculators_config", None), "verifier", None)
-    if verifier is not None:
-        verifier.name_or_path = str(args.verifier_model)
-
-    sample_from_anchor = legacy._parse_bool_override(args.sample_from_anchor)
-    if sample_from_anchor is not None:
-        config.sample_from_anchor = sample_from_anchor
-
-    d2t, t2d = legacy._load_vocab_mapping_tensors(
-        draft_model_path=args.draft_model,
-        d2t_path=args.d2t_path,
-        t2d_path=args.t2d_path,
-    )
-    model = DSparkDraftModel.from_pretrained(
-        args.draft_model,
-        config=config,
-        d2t=d2t,
-        t2d=t2d,
-    )
-    model = model.to(context.device).eval()
+    model = legacy.load_dspark_draft(args, context.device)
     patch_count = install_draft_attention_cat_compatibility(model)
     if context.is_primary:
         LOGGER.info(
             "Installed NPU-safe K/V concatenation on %d draft attention layers",
             patch_count,
         )
-    legacy._ensure_loaded_vocab_mappings(model, args)
     return model
 
 
@@ -170,7 +148,7 @@ def run(args: argparse.Namespace) -> None:
         target_model = LocalOutputTargetAdapter(
             target_model,
             target_layer_ids,
-            expected_feature_width=int(draft_model.fc.in_features),
+            expected_feature_width=int(draft_model.backbone.fc.in_features),
         ).eval()
         tokenizer = AutoTokenizer.from_pretrained(
             args.tokenizer or args.verifier_model,

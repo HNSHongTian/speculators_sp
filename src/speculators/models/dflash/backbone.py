@@ -9,6 +9,7 @@ from transformers import PretrainedConfig
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, Qwen3RotaryEmbedding
 
 from speculators.models.dflash.model_definitions import Qwen3DFlashDecoderLayer
+from speculators.models.mla import all_layers_use_mla, configure_mla, mla_rotary_config
 from speculators.models.utils import flatten_rope_parameters
 
 
@@ -24,6 +25,7 @@ class DFlashBackbone(nn.Module):
         **decoder_layer_kwargs: int,
     ) -> None:
         super().__init__()
+        configure_mla(tl_config)
         self.layers = nn.ModuleList(
             [
                 self.decoder_layer_class(
@@ -47,6 +49,8 @@ class DFlashBackbone(nn.Module):
             eps=tl_config.rms_norm_eps,  # type: ignore[arg-type]
         )
         rotary_config = flatten_rope_parameters(tl_config)
+        if all_layers_use_mla(tl_config):
+            rotary_config = mla_rotary_config(rotary_config)
         self.rotary_emb = Qwen3RotaryEmbedding(rotary_config)  # type: ignore[arg-type]
 
         self.fc = nn.Linear(

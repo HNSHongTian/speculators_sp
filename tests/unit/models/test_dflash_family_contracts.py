@@ -50,7 +50,7 @@ def legacy_name(name, recipe):
     return name.removeprefix("backbone.")
 
 
-def make_contract_model(recipe, sample_from_anchor):
+def make_contract_model(recipe, sample_from_anchor, **decoder_options):
     model_class, config_class, extra = RECIPES[recipe]
     config = config_class(
         transformer_layer_config=Qwen3Config(
@@ -62,6 +62,7 @@ def make_contract_model(recipe, sample_from_anchor):
             head_dim=8,
             vocab_size=32,
             _attn_implementation="eager",  # type: ignore[call-arg]
+            **decoder_options,
         ),
         draft_vocab_size=32,
         block_size=4,

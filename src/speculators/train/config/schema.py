@@ -168,6 +168,26 @@ class DraftArgs(_Group):
         "magnitude drift across speculation depths "
         "(default: True for eagle3, False otherwise).",
     )
+    draft_use_mla: bool = Field(
+        default=False,
+        description="Enable latent attention on Qwen3 draft layers.",
+        json_schema_extra={"cli_aliases": ["--use-mla"]},
+    )
+    mla_kv_lora_rank: int | None = Field(
+        default=None, gt=0, description="Shared KV latent rank."
+    )
+    mla_q_lora_rank: int | None = Field(
+        default=None, gt=0, description="Optional query latent rank."
+    )
+    mla_qk_nope_head_dim: int | None = Field(
+        default=None, gt=0, description="Non-rotary Q/K width per head."
+    )
+    mla_qk_rope_head_dim: int | None = Field(
+        default=None, gt=0, multiple_of=2, description="Even rotary Q/K width per head."
+    )
+    mla_v_head_dim: int | None = Field(
+        default=None, gt=0, description="Value width per head."
+    )
     sliding_window: int = Field(
         default=2048,
         gt=0,

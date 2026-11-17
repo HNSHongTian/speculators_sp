@@ -34,6 +34,8 @@ Finetunes the model's native multi-token prediction head on domain-specific data
 
 Most algorithms can be paired with any supported verifier model. DFlash2 currently requires the verifier's full vocabulary and an unquantized language-model head; MTP requires a model with native MTP layers. For help choosing between them, see the [Decision Guide](decision_guide.md).
 
+For optional MLA attention in Qwen3 draft models, see [Qwen3 Draft MLA](qwen3_mla.md).
+
 ## Adding New Algorithms
 
 See the [Developer Guide](../../developer/add_algorithm.md) for instructions on adding custom algorithms to Speculators.

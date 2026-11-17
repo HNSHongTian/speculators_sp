@@ -61,6 +61,12 @@ DECODER_SHAPING_FLAGS: dict[str, str] = {
         "draft_hidden_act",
         "sliding_window",
         "full_attention_indices",
+        "draft_use_mla",
+        "mla_kv_lora_rank",
+        "mla_q_lora_rank",
+        "mla_qk_nope_head_dim",
+        "mla_qk_rope_head_dim",
+        "mla_v_head_dim",
     )
 }
 
@@ -234,7 +240,9 @@ def _add_field_argument(
             or field.default is True
         )
         action = argparse.BooleanOptionalAction if optional else "store_true"
-        parser.add_argument(flag, action=action, **kwargs)
+        aliases = extra.get("cli_aliases")
+        flags = [flag, *aliases] if isinstance(aliases, list) else [flag]
+        parser.add_argument(*flags, action=action, **kwargs)
         return
 
     if is_list:
@@ -327,6 +335,18 @@ def _validate_draft_init(cfg: TrainConfig, provided: set[str]) -> None:
     """
     shaping = [flag for dest, flag in DECODER_SHAPING_FLAGS.items() if dest in provided]
     with_draft_config = shaping + (["--draft-config"] if cfg.draft.draft_config else [])
+    if cfg.draft.draft_use_mla:
+        if cfg.draft.draft_arch != "qwen3" or cfg.speculator_type not in (
+            "dflash",
+            "dspark",
+            "eagle3",
+            "peagle",
+        ):
+            raise ConfigError(
+                "--draft-use-mla requires a Qwen3 DFlash/DSpark/Eagle3/PEagle draft"
+            )
+    elif any(name.startswith("mla_") for name in provided):
+        raise ConfigError("--mla-* dimensions require --draft-use-mla")
     if cfg.draft.from_pretrained:
         _reject_conflicts(
             with_draft_config,

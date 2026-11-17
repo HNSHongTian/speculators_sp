@@ -23,6 +23,7 @@ from speculators.models.dflash.utils import (
     rename_checkpoint_key,
     select_anchors,
 )
+from speculators.models.mla import configure_mla
 from speculators.models.utils import (
     conditional_torch_compile,
     resolve_target_layer_ids,
@@ -262,6 +263,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             GreedyTokenProposalConfig,
         )
 
+        configure_mla(verifier_config, **kwargs)
         target_layer_ids = resolve_target_layer_ids(
             kwargs.get("target_layer_ids"),
             kwargs["verifier_name_or_path"],

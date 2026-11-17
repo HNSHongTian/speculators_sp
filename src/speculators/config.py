@@ -325,6 +325,12 @@ class SpeculatorModelConfig(PydanticClassRegistryMixin, PretrainedConfig):
         if not isinstance(value, dict):
             return value
 
+        if "mla" in (value.get("layer_types") or []):
+            from speculators.models.draft_config import (  # noqa: PLC0415
+                transformer_config_from_dict,
+            )
+
+            return transformer_config_from_dict(value)
         if "model_type" in value:
             config_class = AutoConfig.for_model(value["model_type"]).__class__
         else:
