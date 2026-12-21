@@ -577,6 +577,11 @@ class DFlash2Args(_Group):
 class DSparkArgs(_Group):
     """DSpark-exclusive heads (sequential Markov head + confidence head)."""
 
+    verify_xing4_init: bool = Field(
+        default=False,
+        description="On rank 0, compare freshly imported Xing4 weights with the "
+        "verifier before sharding or restoring training state.",
+    )
     xing4_init_layer_ids: list[int] | None = Field(
         default=None,
         description="Zero-based Xing4 source layers, e.g. 19 28 37 or 0 1 19 28 37. "

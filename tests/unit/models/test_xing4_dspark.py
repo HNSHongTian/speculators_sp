@@ -12,6 +12,7 @@ from speculators.models.dspark.xing4 import (
     check_layout,
     xing4_config,
 )
+from speculators.models.dspark.xing4_init import log_xing4_init
 from speculators.train.cli import build_draft_model
 from speculators.train.config.schema import TrainConfig
 
@@ -58,7 +59,7 @@ def verifier(tmp_path, monkeypatch):
     return tmp_path, w
 
 
-def build(path, ids, checkpoint=None):
+def build(path, ids, checkpoint=None, *, verify=False):
     argv = [
         "--verifier-name-or-path",
         str(path),
@@ -77,6 +78,8 @@ def build(path, ids, checkpoint=None):
         "--draft-attn-impl",
         "sdpa",
     ]
+    if verify:
+        argv.append("--verify-xing4-init")
     if ids:
         argv.extend(["--xing4-init-layer-ids", *map(str, ids)])
     if checkpoint:
@@ -223,3 +226,49 @@ def test_fsdp_expert_grads_match_across_routes(verifier):
             torch.testing.assert_close(grad, target, rtol=0, atol=0)
         layouts.append([g.shape for g in grads])
     assert layouts[0] == layouts[1]
+
+
+def test_init_log_and_verify(verifier, caplog, monkeypatch):
+    path, _ = verifier
+    caplog.set_level("INFO", logger="speculators.models.dspark.xing4_init")
+    model = build(path, [19, 28, 37], verify=True)
+    assert "draft[0] <- verifier[19] MoE" in caplog.text
+    assert "max_abs_diff=0.0" in caplog.text
+    assert "embed_tokens <- model.embed_tokens.weight frozen=True" in caplog.text
+    assert "loaded=96 verified=96" in caplog.text
+    model.save_pretrained(path / "three")
+    caplog.clear()
+    build(path, [0, 1, 19, 28, 37], path / "three", verify=True)
+    assert "draft[0] <- verifier[0] Dense" in caplog.text
+    assert "draft[2] <- checkpoint[0] MoE" in caplog.text
+    assert "loaded=36 verified=36" in caplog.text
+    caplog.clear()
+    build(path, None, path / "three")
+    assert "draft[0] <- checkpoint[0]" in caplog.text
+    assert "loaded=0 verified=0" in caplog.text
+    caplog.clear()
+    monkeypatch.setattr("speculators.train.cli.get_rank", lambda: 1)
+    build(path, [19, 28, 37], verify=True)
+    assert "Xing4 init" not in caplog.text
+
+
+def test_verify_rejects_modified_weight(verifier):
+    path, _ = verifier
+    model = build(path, [19, 28, 37])
+    with torch.no_grad():
+        model.layers[1].mlp.gate.weight.add_(0.5)
+    with pytest.raises(ValueError, match=r"model.layers.28.mlp.gate.weight"):
+        log_xing4_init(model, None, verify=True)
+
+
+def test_xing4_default_log_reports_fallback(verifier, caplog):
+    path, w = verifier
+    del w["model.norm.weight"]
+    save_file(w, path / "model.safetensors")
+    caplog.set_level("INFO", logger="speculators.models.dspark.xing4_init")
+    build(path, [19, 28, 37])
+    assert "unexpected final norm source model.layers." in caplog.text
+    assert "loaded=96 verified=0" in caplog.text
+    assert "max_abs_diff" not in caplog.text
+    with pytest.raises(ValueError, match="Unexpected final norm source"):
+        build(path, [19, 28, 37], verify=True)

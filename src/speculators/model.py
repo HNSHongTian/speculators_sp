@@ -157,11 +157,16 @@ class DraftVocabMixin(nn.Module):
         if hasattr(self, "verifier_norm"):
             weights_to_load.append("model.norm.weight")
 
+        # Preserve actual checkpoint names for Xing4 logging, including aliases.
+        load_kwargs = {}
+        if getattr(self.config, "xing4_init_layer_ids", None):
+            self.verifier_weight_keys = {}
+            load_kwargs["resolved_keys"] = self.verifier_weight_keys
         verifier_weights = load_model_layers(
             weights_to_load,
             verifier_config.name_or_path,
+            **load_kwargs,
         )
-
         embed_tokens_weight = verifier_weights["embed_tokens.weight"]
         lm_head_weight = verifier_weights.get("lm_head.weight", embed_tokens_weight)
 

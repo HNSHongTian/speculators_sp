@@ -93,7 +93,10 @@ def list_checkpoint_keys(checkpoint_dir: str | Path) -> list[str]:
 
 
 def load_model_layers(
-    layer_names: list[str], model_path: str
+    layer_names: list[str],
+    model_path: str,
+    *,
+    resolved_keys: dict[str, str] | None = None,
 ) -> dict[str, torch.Tensor]:
     """
     Load one or more named tensors from a HF repo using safetensors shards.
@@ -103,6 +106,7 @@ def load_model_layers(
     ["model.embed_tokens.weight", "lm_head.weight"]
     :param model_path: either a local directory of huggingface model
     containing model.safetensors.index
+    :param resolved_keys: optional output mapping of requested to actual tensor names
     :return: dict mapping input names/patterns to loaded tensors
     """
     # download the index file or build weight map for single-file models
@@ -146,6 +150,8 @@ def load_model_layers(
         with safe_open(shard_path, framework="pt", device="cpu") as f:
             for name, key in name_key_pairs:
                 out[name] = f.get_tensor(key)
+    if resolved_keys is not None:
+        resolved_keys.update(name_to_key)
     return out
 
 

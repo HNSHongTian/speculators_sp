@@ -523,6 +523,17 @@ class Trainer:
             self.resume_from_checkpoint and self.checkpointer.previous_epoch != -1
         )
 
+        if (
+            load_checkpoint
+            and getattr(
+                getattr(self.model, "config", None), "xing4_init_layer_ids", None
+            )
+            and get_rank() == 0
+        ):
+            root_logger.info(
+                "Xing4 init: restoring %s overrides initial weights",
+                self.checkpointer.prev_path,
+            )
         if not self.is_distributed:
             self.model.to(self.local_rank)  # type: ignore[arg-type]
             if load_checkpoint:

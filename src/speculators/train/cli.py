@@ -616,6 +616,28 @@ def build_draft_model(
     d2t: torch.Tensor | None,
     draft_vocab_size: int | None,
 ) -> SpeculatorModel:
+    """Build the model and report the initial weights before trainer resume."""
+    model = _build_draft_model(args, model_class, t2d, d2t, draft_vocab_size)
+    verify = getattr(args, "verify_xing4_init", False)
+    if getattr(getattr(model, "config", None), "xing4_init_layer_ids", None):
+        if get_rank() == 0:
+            from speculators.models.dspark.xing4_init import (  # noqa: PLC0415
+                log_xing4_init,
+            )
+
+            log_xing4_init(model, args.from_pretrained, verify=verify)
+    elif verify:
+        raise ValueError("--verify-xing4-init requires an Xing4 DSpark draft")
+    return model
+
+
+def _build_draft_model(
+    args: argparse.Namespace,
+    model_class: type[SpeculatorModel],
+    t2d: torch.Tensor | None,
+    d2t: torch.Tensor | None,
+    draft_vocab_size: int | None,
+) -> SpeculatorModel:
     """Resolve the draft model from one of these sources:
 
     * ``--from-pretrained``: finetune existing weights, or -- when the path is a

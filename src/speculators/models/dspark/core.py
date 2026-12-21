@@ -87,6 +87,7 @@ class DSparkDraftModel(DFlashDraftModel):
         self.backbone.sliding_window_indices = list(range(5))
         cfg.num_hidden_layers = 5
         self.config.xing4_init_layer_ids = ids
+        self.xing4_prepended_dense = True
 
     def __init__(self, config: DSparkSpeculatorConfig) -> None:
         cfg = config.transformer_layer_config
