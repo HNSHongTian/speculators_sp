@@ -10,6 +10,15 @@ from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.config import DSparkSpeculatorConfig
 from speculators.models.dspark.metrics import compute_metrics
 from speculators.models.dspark.model_definitions import ConfidenceHead, MarkovHead
+from speculators.models.dspark.xing4 import (
+    MOE_COUNT,
+    Xing4Backbone,
+    Xing4DecoderLayer,
+    Xing4DraftConfig,
+    Xing4RMSNorm,
+    load_layers,
+    xing4_config,
+)
 
 _DEFAULT_LOSS_CONFIG: LossConfig = {"kl_div": (kl_div_loss, 1.0)}
 
@@ -29,10 +38,83 @@ class DSparkDraftModel(DFlashDraftModel):
 
     config_class: ClassVar[type[DSparkSpeculatorConfig]] = DSparkSpeculatorConfig  # type: ignore[misc,assignment]
 
+    def _make_backbone(self, config):
+        if config.xing4_init_layer_ids is None:
+            return super()._make_backbone(config)
+        return Xing4Backbone(
+            config.transformer_layer_config,
+            config.xing4_init_layer_ids,
+            len(self.target_layer_ids),
+        )
+
+    @torch.no_grad()
+    def initialize_xing4(self):
+        ids = self.config.xing4_init_layer_ids
+        if ids is not None:
+            load_layers(
+                self.layers, ids, self.config.speculators_config.verifier.name_or_path
+            )
+            self.backbone.norm.weight.copy_(self.verifier_norm.weight)
+
+    def prepend_xing4_dense(self, path, ids):
+        """Expand a loaded three-MoE draft without replacing its trained tensors."""
+        old = self.config.xing4_init_layer_ids
+        if old is None or len(old) != MOE_COUNT or ids != [0, 1, *old]:
+            raise ValueError(
+                "Expansion requires 0 1 followed by the checkpoint's three MoE IDs"
+            )
+        cfg = self.config.transformer_layer_config
+        source = xing4_config(path, ids, cfg.sliding_window)
+        for key in (
+            "hidden_size",
+            "hc_mult",
+            "qk_rope_head_dim",
+            "qk_nope_head_dim",
+            "num_attention_heads",
+            "rope_parameters",
+            "v_head_dim",
+            "kv_lora_rank",
+            "q_lora_rank",
+            "intermediate_size",
+            "rms_norm_eps",
+        ):
+            if getattr(source, key) != getattr(cfg, key):
+                raise ValueError(f"Xing4 verifier mismatch for {key}")
+        dense = torch.nn.ModuleList(Xing4DecoderLayer(cfg, i) for i in (0, 1))
+        load_layers(dense, [0, 1], path)
+        dense.to(self.backbone.fc.weight)
+        self.backbone.layers = dense + self.layers
+        self.backbone.sliding_window_indices = list(range(5))
+        cfg.num_hidden_layers = 5
+        self.config.xing4_init_layer_ids = ids
+
     def __init__(self, config: DSparkSpeculatorConfig) -> None:
+        cfg = config.transformer_layer_config
+        use_xing4 = config.xing4_init_layer_ids is not None
+        if isinstance(cfg, Xing4DraftConfig) != use_xing4:
+            raise ValueError(
+                "Xing4 config and initialization layer IDs must be supplied together"
+            )
+        if use_xing4:
+            if (
+                getattr(cfg, "is_causal", True) is False
+                or config.sliding_window_non_causal
+                or config.draft_vocab_size
+                not in (
+                    None,
+                    cfg.vocab_size,
+                )
+            ):
+                raise ValueError("Xing4 requires causal SWA and full vocabulary")
+            cfg._attn_implementation = "sdpa"  # noqa: SLF001
+
         super().__init__(config=config)
 
         hidden_size = config.transformer_layer_config.hidden_size
+        if use_xing4:
+            self.verifier_norm = Xing4RMSNorm(
+                hidden_size, cfg.rms_norm_eps
+            ).requires_grad_(False)
 
         self.markov_head: MarkovHead | None = None
         if config.markov_rank > 0:
@@ -68,6 +150,7 @@ class DSparkDraftModel(DFlashDraftModel):
         confidence_head_with_markov_arg = kwargs.get("confidence_head_with_markov")
         config = DSparkSpeculatorConfig(
             **cls._build_base_config_kwargs("dspark", verifier_config, **kwargs),
+            xing4_init_layer_ids=kwargs.get("xing4_init_layer_ids"),
             markov_rank=kwargs.get("markov_rank", 256),
             markov_head_type=kwargs.get("markov_head_type", "vanilla"),
             enable_confidence_head=(
@@ -85,6 +168,7 @@ class DSparkDraftModel(DFlashDraftModel):
         model = cls(config=config)
         model.load_vocab_mappings(t2d, d2t)
         model.load_verifier_weights()
+        model.initialize_xing4()
         return model
 
     @staticmethod

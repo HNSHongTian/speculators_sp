@@ -4,6 +4,7 @@ from pydantic import Field
 
 from speculators import SpeculatorModelConfig
 from speculators.models.dflash.config import DFlashSpeculatorConfig
+from speculators.models.dspark.xing4 import Xing4DraftConfig  # noqa: F401 - register nested HF config
 
 __all__ = [
     "DSparkSpeculatorConfig",
@@ -24,6 +25,8 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         default_factory=lambda: ["DSparkSpeculator"],
         description="Model architectures that can load these weights",
     )
+
+    xing4_init_layer_ids: list[int] | None = None
 
     sample_from_anchor: bool = Field(
         default=True,

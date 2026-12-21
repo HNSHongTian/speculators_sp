@@ -581,7 +581,15 @@ class Trainer:
         # Scope DDP to the DP sub-group so its all-reduce averages across DP
         # peers only; the trainer sums SP gradients at the optimizer boundary.
         dp_group = get_dp_group()
-        self.model = DistributedDataParallel(self.model, process_group=dp_group)  # type: ignore[assignment]
+        self.model = DistributedDataParallel(
+            self.model,
+            process_group=dp_group,
+            find_unused_parameters=bool(
+                getattr(
+                    getattr(self.model, "config", None), "xing4_init_layer_ids", None
+                )
+            ),
+        )  # type: ignore[assignment]
 
     def setup_optimizer(self):
         # Setup optimizer(s). The "muon" option returns two optimizers (Muon for the

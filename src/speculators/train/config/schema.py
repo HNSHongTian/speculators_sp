@@ -577,6 +577,11 @@ class DFlash2Args(_Group):
 class DSparkArgs(_Group):
     """DSpark-exclusive heads (sequential Markov head + confidence head)."""
 
+    xing4_init_layer_ids: list[int] | None = Field(
+        default=None,
+        description="Zero-based Xing4 source layers, e.g. 19 28 37 or 0 1 19 28 37. "
+        "With a trained three-layer Xing4 draft, prefix 0 1 to expand it.",
+    )
     markov_rank: int = Field(
         default=256,
         description="DSpark: low-rank dim of the Markov logit-bias head "
@@ -862,6 +867,7 @@ class TrainConfig(BaseSettings):
             self.draft.sliding_window_non_causal = self.speculator_type == "dflash2"
         if self.optimizer.muon_lr is None:
             self.optimizer.muon_lr = self.optimizer.lr
+        self._resolve_xing4()
         if self.draft.num_layers is None:
             self.draft.num_layers = 5 if is_dflash_family else 1
         if self.dflash.per_position_loss_weight is None:
@@ -873,6 +879,27 @@ class TrainConfig(BaseSettings):
         if self.dflash.block_size is None:
             self.dflash.block_size = _DEFAULT_BLOCK_SIZE.get(self.speculator_type, 8)
         return self
+
+    def _resolve_xing4(self) -> None:
+        ids = self.dspark.xing4_init_layer_ids
+        if ids is not None:
+            if self.speculator_type != "dspark" or self.draft.num_layers not in (
+                None,
+                len(ids),
+            ):
+                raise ValueError("Xing4 requires dspark and matching --num-layers")
+            self.draft.num_layers = len(ids)
+            if (
+                self.trainer.sp_size != 1
+                or self.dflash.causal_attention is False
+                or self.draft.full_attention_indices
+                or self.draft.sliding_window_non_causal
+            ):
+                raise ValueError(
+                    "Xing4 requires --sp-size 1 and causal SWA on all layers"
+                )
+            if self.draft.draft_attn_impl != "sdpa":
+                raise ValueError("Use --draft-attn-impl sdpa for Xing4")
 
     @model_validator(mode="after")
     def _validate_dpace(self) -> "TrainConfig":

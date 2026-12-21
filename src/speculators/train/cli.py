@@ -563,6 +563,49 @@ def _build_from_config_only(
         model.load_vocab_mappings(t2d, d2t)  # type: ignore[attr-defined, operator]
     if hasattr(model, "load_verifier_weights"):
         model.load_verifier_weights()  # type: ignore[attr-defined, operator]
+    if getattr(config, "xing4_init_layer_ids", None):
+        model.initialize_xing4()
+    return model
+
+
+def _load_existing_draft(args, model_class, t2d, d2t, ids):
+    """Restore trained weights before optionally prepending Xing4 Dense layers."""
+    if is_config_only_dir(args.from_pretrained):
+        if ids is not None:
+            raise ValueError("Expansion requires a trained checkpoint, not config only")
+        logger.info(
+            "--from-pretrained points to a config-only directory ('%s'); "
+            "initializing fresh draft weights from the saved speculator config.",
+            args.from_pretrained,
+        )
+        return _build_from_config_only(
+            model_class,
+            args.from_pretrained,
+            t2d=t2d,
+            d2t=d2t,
+            verifier_name_or_path=args.verifier_name_or_path,
+            draft_attn_impl=args.draft_attn_impl,
+        )
+    # _attn_implementation is never serialized by HF configs, so re-apply
+    # the CLI selection before construction -- mirroring from_training_args.
+    config = model_class.config_class.from_pretrained(args.from_pretrained)
+    if getattr(config, "xing4_init_layer_ids", None):
+        config.speculators_config.verifier.name_or_path = args.verifier_name_or_path
+        if (
+            args.target_layer_ids is not None
+            and args.target_layer_ids != config.aux_hidden_state_layer_ids
+        ):
+            raise ValueError("Xing4 checkpoint and --target-layer-ids disagree")
+    config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
+    model = model_class.from_pretrained(
+        args.from_pretrained,
+        config=config,
+        t2d=t2d,
+        d2t=d2t,
+        verifier=args.verifier_name_or_path,
+    )
+    if ids is not None and ids != getattr(config, "xing4_init_layer_ids", None):
+        model.prepend_xing4_dense(args.verifier_name_or_path, ids)
     return model
 
 
@@ -587,32 +630,11 @@ def build_draft_model(
     extracts the native MTP head weights from the verifier, so the decoder-shaping
     flags and ``--draft-config`` do not apply.
     """
+    ids = getattr(args, "xing4_init_layer_ids", None)
+    if ids is not None and args.draft_config:
+        raise ValueError("--draft-config conflicts with --xing4-init-layer-ids")
     if args.from_pretrained:
-        if is_config_only_dir(args.from_pretrained):
-            logger.info(
-                "--from-pretrained points to a config-only directory ('%s'); "
-                "initializing fresh draft weights from the saved speculator config.",
-                args.from_pretrained,
-            )
-            return _build_from_config_only(
-                model_class,
-                args.from_pretrained,
-                t2d=t2d,
-                d2t=d2t,
-                verifier_name_or_path=args.verifier_name_or_path,
-                draft_attn_impl=args.draft_attn_impl,
-            )
-        # _attn_implementation is never serialized by HF configs, so re-apply
-        # the CLI selection before construction -- mirroring from_training_args.
-        config = model_class.config_class.from_pretrained(args.from_pretrained)
-        config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
-        return model_class.from_pretrained(
-            args.from_pretrained,
-            config=config,
-            t2d=t2d,
-            d2t=d2t,
-            verifier=args.verifier_name_or_path,
-        )
+        return _load_existing_draft(args, model_class, t2d, d2t, ids)
 
     if args.speculator_type == "mtp":
         # MTP uses the verifier's own decoder config as the draft
@@ -624,7 +646,15 @@ def build_draft_model(
             trust_remote_code=getattr(args, "trust_remote_code", False),
         )
     else:
-        if args.draft_config:
+        if ids is not None:
+            from speculators.models.dspark.xing4 import xing4_config  # noqa: PLC0415
+
+            transformer_layer_config = xing4_config(
+                args.verifier_name_or_path, ids, args.sliding_window
+            )
+            if args.target_layer_ids is None:
+                args.target_layer_ids = ids[-3:]
+        elif args.draft_config:
             transformer_layer_config = load_draft_transformer_layer_config(
                 args.draft_config,
                 args.verifier_name_or_path,
@@ -758,6 +788,8 @@ def main(cfg: TrainConfig):  # noqa: C901
     draft_model = build_draft_model(args, model_class, t2d, d2t, draft_vocab_size)
 
     if sp_size > 1:
+        if getattr(draft_model.config, "xing4_init_layer_ids", None):
+            raise ValueError("Xing4 DSpark requires --sp-size 1")
         layer_config = draft_model.config.transformer_layer_config
         q_heads = layer_config.num_attention_heads
         kv_heads = layer_config.num_key_value_heads
