@@ -201,3 +201,25 @@ def test_causal_window(verifier):
     assert torch.where(mask[1])[0].tolist() == [3, 8, 9]
     assert torch.where(mask[2])[0].tolist() == [8, 9, 10]
     assert torch.where(mask[3])[0].tolist() == [3, 4, 11]
+
+
+def test_fsdp_expert_grads_match_across_routes(verifier):
+    path, _ = verifier
+    moe = build(path, [19, 28, 37]).layers[0].mlp
+    x = torch.randn(4, 16, requires_grad=True)
+    weights = torch.full((4, 2), 0.5, requires_grad=True)
+    layouts = []
+    for routes in ([[0, 1]] * 4, [[1, 2], [2, 3]] * 2):
+        ids = torch.tensor(routes)
+        params = (x, weights, *moe.experts.parameters())
+        ref = moe.moe(x, ids, weights)
+        expected = torch.autograd.grad(ref.sum(), params, allow_unused=True)
+        assert any(g is None for g in expected)
+        actual = moe.moe(x, ids, weights, materialize_unused_grads=True)
+        grads = torch.autograd.grad(actual.sum(), params)
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        for grad, original in zip(grads, expected, strict=True):
+            target = torch.zeros_like(grad) if original is None else original
+            torch.testing.assert_close(grad, target, rtol=0, atol=0)
+        layouts.append([g.shape for g in grads])
+    assert layouts[0] == layouts[1]
