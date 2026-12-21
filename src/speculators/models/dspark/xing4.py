@@ -650,6 +650,7 @@ class Xing4Backbone(nn.Module):
         position_ids,
         sliding_window_attn_mask,
         full_attn_mask=None,
+        **_batch_metadata,  # Trainer tracks error_records outside the backbone.
     ):
         if sliding_window_attn_mask is None or full_attn_mask is not None:
             raise ValueError("Xing4 DSpark requires a sliding window mask")

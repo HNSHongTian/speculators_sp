@@ -93,6 +93,7 @@ def step(model):
         torch.randn(1, 24, 16),
         torch.zeros(1, 24, dtype=torch.long),
         max_anchors=3,
+        error_records=0,  # Present even when every sample loaded successfully.
         loss_config=model.get_trainer_kwargs(
             loss_fn='{"ce": 0.1, "tv": 0.9}', loss_implementation="eager"
         )[0]["loss_config"],
