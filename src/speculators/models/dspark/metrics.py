@@ -11,8 +11,9 @@ and ``eal`` from greedy argmax matches (acceptance at temperature 0, and the
 value comparable across the DFlash family).
 """
 
+import math
 from collections.abc import Callable
-from functools import partial
+from functools import lru_cache, partial
 
 import torch
 from torch.nn.functional import binary_cross_entropy_with_logits
@@ -101,6 +102,28 @@ def compute_confidence_loss_and_metrics(
     return conf_loss, metrics
 
 
+def grouped_position_weights(
+    sizes: list[int], weights: list[float], gammas: list[float] | None, gamma: float
+) -> tuple[float, ...]:
+    """Allocate the baseline full-block weight sum across contiguous groups."""
+    mass = sum(math.exp(-i / gamma) for i in range(sum(sizes)))
+    total = sum(weights)
+    result = []
+    for size, weight, decay in zip(
+        sizes, weights, gammas or [gamma] * len(sizes), strict=True
+    ):
+        local = [math.exp(-i / decay) for i in range(size)]
+        scale = mass * (weight / total) / sum(local)
+        result.extend(scale * value for value in local)
+    return tuple(result)
+
+
+@lru_cache(maxsize=16)
+def _weight_table(weights: tuple[float, ...], device: torch.device) -> torch.Tensor:
+    """Avoid a host-to-device copy on every forward."""
+    return torch.tensor(weights, dtype=torch.float32, device=device)
+
+
 def compute_metrics(
     logits: torch.Tensor,  # [1, T, draft_vocab_size] (Markov-corrected)
     targets: torch.Tensor,  # [1, T, draft_vocab_size]
@@ -113,6 +136,7 @@ def compute_metrics(
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     sample_from_anchor: bool = True,
+    grouped_weights: tuple[float, ...] | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """Compute the DSpark loss and a metrics dict (``*_sum``/``*_total`` pairs)."""
 
@@ -124,6 +148,23 @@ def compute_metrics(
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
     )
+
+    if per_position_loss_weight == "grouped":
+        if (
+            not sample_from_anchor
+            or grouped_weights is None
+            or len(grouped_weights) != block_size
+        ):
+            raise ValueError(
+                "grouped loss requires sample_from_anchor=True "
+                "and weights matching the model block size"
+            )
+        position_weights = _weight_table(grouped_weights, loss_mask.device)[pos_idx]
+
+        def grouped_decay(_pos_idx, **_kwargs):
+            return position_weights
+
+        decay_fn = grouped_decay
 
     # With an all-fused config the TV behind accept_rate and both argmaxes
     # come from the loss's own kernel pass (TV as a metric-only term when the

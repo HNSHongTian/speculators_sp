@@ -8,7 +8,7 @@ from speculators.model import SpeculatorModel
 from speculators.models.components import BackboneInputs, BlockLayout
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dspark.config import DSparkSpeculatorConfig
-from speculators.models.dspark.metrics import compute_metrics
+from speculators.models.dspark.metrics import compute_metrics, grouped_position_weights
 from speculators.models.dspark.model_definitions import ConfidenceHead, MarkovHead
 from speculators.models.dspark.xing4 import (
     MOE_COUNT,
@@ -192,6 +192,13 @@ class DSparkDraftModel(DFlashDraftModel):
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
         }
+        if per_position_loss_weight == "grouped":
+            shared["grouped_weights"] = grouped_position_weights(
+                kwargs["loss_group_sizes"],
+                kwargs["loss_group_weights"],
+                kwargs.get("loss_group_gammas"),
+                gamma,
+            )
         return dict(shared), dict(shared)
 
     def prepare_backbone_inputs(
@@ -237,6 +244,7 @@ class DSparkDraftModel(DFlashDraftModel):
         confidence_head_alpha: float = 1.0,
         per_position_loss_weight: str = "fixed-exp-decay",
         dpace_alpha: float = 0.5,
+        grouped_weights: tuple[float, ...] | None = None,
         **kwargs,
     ):
         return super().forward(
@@ -251,7 +259,10 @@ class DSparkDraftModel(DFlashDraftModel):
             max_anchors=max_anchors,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
-            loss_kwargs={"confidence_head_alpha": confidence_head_alpha},
+            loss_kwargs={
+                "confidence_head_alpha": confidence_head_alpha,
+                "grouped_weights": grouped_weights,
+            },
             **kwargs,
         )
 
@@ -303,6 +314,7 @@ class DSparkDraftModel(DFlashDraftModel):
         per_position_loss_weight: str,
         dpace_alpha: float,
         confidence_head_alpha=1.0,
+        grouped_weights=None,
         **_kwargs,
     ):
         logits, confidence_logits = correction
@@ -318,4 +330,5 @@ class DSparkDraftModel(DFlashDraftModel):
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
             sample_from_anchor=self.config.sample_from_anchor,
+            grouped_weights=grouped_weights,
         )

@@ -5,7 +5,7 @@ import torch
 from torch.nn.functional import binary_cross_entropy_with_logits
 
 from speculators.losses import resolve_loss_config
-from speculators.models.dspark.metrics import compute_metrics
+from speculators.models.dspark.metrics import compute_metrics, grouped_position_weights
 
 _DEFAULT_LOSS = resolve_loss_config('{"ce": 0.1, "tv": 0.9}', "eager")
 
@@ -17,7 +17,9 @@ def _ids_to_logits(ids: torch.Tensor, vocab_size: int) -> torch.Tensor:
 
 
 class TestComputeMetrics:
-    @pytest.mark.parametrize("per_position_loss_weight", ["fixed-exp-decay", "dpace"])
+    @pytest.mark.parametrize(
+        "per_position_loss_weight", ["fixed-exp-decay", "dpace", "grouped"]
+    )
     def test_empty_loss_mask_keeps_backward_graph_with_zero_gradients(
         self, per_position_loss_weight
     ):
@@ -35,6 +37,9 @@ class TestComputeMetrics:
             block_size=2,
             loss_config=_DEFAULT_LOSS,
             per_position_loss_weight=per_position_loss_weight,
+            grouped_weights=(1.0, 0.5)
+            if per_position_loss_weight == "grouped"
+            else None,
         )
         loss.backward()
 
@@ -285,3 +290,66 @@ class TestComputeMetrics:
             assert key in metrics
         # all metric values must be tensors (so dist.reduce works in the trainer)
         assert all(torch.is_tensor(v) for v in metrics.values())
+
+
+@pytest.mark.parametrize(
+    ("sizes", "ratios"),
+    [
+        ([1, 6], [45, 55]),
+        ([1, 2, 4], [45, 35, 20]),
+        ([1, 3, 3], [45, 40, 15]),
+    ],
+)
+def test_grouped_loss_and_gradients(sizes, ratios):
+    gamma = 3.0
+    weights = grouped_position_weights(sizes, ratios, None, gamma)
+    baseline = torch.exp(-torch.arange(7) / gamma)
+    expected = (
+        torch.cat(
+            [
+                ratio / 100 * group / group.sum()
+                for group, ratio in zip(baseline.split(sizes), ratios, strict=True)
+            ]
+        )
+        * baseline.sum()
+    )
+    torch.testing.assert_close(torch.tensor(weights), expected)
+    logits = torch.randn(1, 14, 8, requires_grad=True)
+    targets = torch.randn_like(logits)
+    mask = torch.tensor([[1.0] * 10 + [0.0] * 4])
+    conf = torch.randn(1, 14, requires_grad=True)
+    loss, metrics = compute_metrics(
+        logits,
+        targets,
+        conf,
+        mask,
+        7,
+        _DEFAULT_LOSS,
+        gamma=gamma,
+        per_position_loss_weight="grouped",
+        grouped_weights=weights,
+    )
+    original, original_metrics = compute_metrics(
+        logits,
+        targets,
+        conf,
+        mask,
+        7,
+        _DEFAULT_LOSS,
+        gamma=gamma,
+    )
+    ce = (
+        -logits.log_softmax(-1).gather(-1, targets.argmax(-1, keepdim=True)).squeeze(-1)
+    )
+    tv = (logits.softmax(-1) - targets.softmax(-1)).abs().sum(-1) / 2
+    delta = (
+        (0.1 * ce + 0.9 * tv) * mask * (expected - baseline).repeat(2)
+    ).sum() / mask.sum()
+    torch.testing.assert_close(loss, original + delta)
+    for actual, reference in zip(
+        torch.autograd.grad(loss, (logits, conf)),
+        torch.autograd.grad(original + delta, (logits, conf)),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(metrics["eal_sum"], original_metrics["eal_sum"])

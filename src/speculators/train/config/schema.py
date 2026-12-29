@@ -4,6 +4,7 @@ Each tunable is one typed ``pydantic`` field; adding one is a one-field edit.
 :class:`TrainConfig` is the sole public type (``resolution`` builds the CLI).
 """
 
+import math
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Literal, cast
@@ -531,10 +532,12 @@ class DFlashArgs(_Group):
     dflash_decay_gamma: float = Field(
         default=4.0, description="Decay gamma for DFlash-family loss weighting."
     )
-    per_position_loss_weight: Literal["fixed-exp-decay", "dpace"] | None = Field(
-        default=None,
-        description="Per-position loss weight option for D-PACE support "
-        "(default: dpace for dflash, fixed-exp-decay otherwise).",
+    per_position_loss_weight: Literal["fixed-exp-decay", "dpace", "grouped"] | None = (
+        Field(
+            default=None,
+            description="Position weighting, including grouped for DSpark "
+            "(default: dpace for dflash, fixed-exp-decay otherwise).",
+        )
     )
     dpace_alpha: float = Field(
         default=0.5,
@@ -577,6 +580,17 @@ class DFlash2Args(_Group):
 class DSparkArgs(_Group):
     """DSpark-exclusive heads (sequential Markov head + confidence head)."""
 
+    loss_group_sizes: list[int] | None = Field(
+        default=None,
+        description="Contiguous DSpark prediction group sizes, e.g. 1 3 3.",
+    )
+    loss_group_weights: list[float] | None = Field(
+        default=None, description="Relative loss mass per group, e.g. 45 40 15."
+    )
+    loss_group_gammas: list[float] | None = Field(
+        default=None,
+        description="Within-group decay constants (default: --dflash-decay-gamma).",
+    )
     verify_xing4_init: bool = Field(
         default=False,
         description="On rank 0, compare freshly imported Xing4 weights with the "
@@ -905,6 +919,44 @@ class TrainConfig(BaseSettings):
                 )
             if self.draft.draft_attn_impl != "sdpa":
                 raise ValueError("Use --draft-attn-impl sdpa for Xing4")
+
+    @model_validator(mode="after")
+    def _validate_grouped_loss(self) -> "TrainConfig":
+        sizes = self.dspark.loss_group_sizes
+        weights = self.dspark.loss_group_weights
+        gammas = self.dspark.loss_group_gammas
+        if self.dflash.per_position_loss_weight != "grouped":
+            if any(x is not None for x in (sizes, weights, gammas)):
+                raise ValueError(
+                    "--loss-group-* requires --per-position-loss-weight grouped"
+                )
+            return self
+        if self.speculator_type != "dspark" or self.dflash.sample_from_anchor is False:
+            raise ValueError(
+                "grouped loss requires dspark with sample_from_anchor=True"
+            )
+        if not sizes or min(sizes) < 1 or sum(sizes) != self.dflash.block_size:
+            raise ValueError(
+                "--loss-group-sizes must be positive and sum to --block-size"
+            )
+        if (
+            not weights
+            or len(weights) != len(sizes)
+            or not all(math.isfinite(w) and w >= 0 for w in weights)
+            or not 0 < sum(weights) < math.inf
+        ):
+            raise ValueError(
+                "--loss-group-weights needs one nonnegative weight per group "
+                "and a positive finite sum"
+            )
+        if gammas is not None and len(gammas) != len(sizes):
+            raise ValueError("--loss-group-gammas needs one gamma per group")
+        if not all(
+            math.isfinite(g) and g > 0
+            for g in [self.dflash.dflash_decay_gamma, *(gammas or [])]
+        ):
+            raise ValueError("grouped loss requires finite positive gammas")
+        return self
 
     @model_validator(mode="after")
     def _validate_dpace(self) -> "TrainConfig":

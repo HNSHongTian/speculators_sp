@@ -8,6 +8,7 @@ real parser is proven separately by the example-recipe tests, not a golden
 
 import pytest
 
+from speculators.models.dspark.core import DSparkDraftModel
 from speculators.train.config import TrainConfig
 from speculators.train.config.schema import (
     CONFIG_DESTS,
@@ -209,3 +210,64 @@ def test_vllm_endpoint_wraps_a_single_string():
 def test_vllm_endpoint_rejects_empty_urls():
     with pytest.raises(ValueError, match="non-empty"):
         GenerationArgs(vllm_endpoint=[""])
+
+
+def test_dspark_grouped_cli():
+    config = TrainConfig.resolve(
+        [
+            "--verifier-name-or-path",
+            "target",
+            "--speculator-type",
+            "dspark",
+            "--block-size",
+            "7",
+            "--per-position-loss-weight",
+            "grouped",
+            "--loss-group-sizes",
+            "1",
+            "3",
+            "3",
+            "--loss-group-weights",
+            "45",
+            "40",
+            "15",
+            "--loss-group-gammas",
+            "3",
+            "2",
+            "1",
+            "--dflash-decay-gamma",
+            "3",
+        ]
+    )
+    train, val = DSparkDraftModel.get_trainer_kwargs(**config.flatten())
+    weights = train["grouped_weights"]
+    assert weights == val["grouped_weights"]
+    assert weights[0] / sum(weights) == pytest.approx(0.45)
+    assert weights[2] / weights[1] == pytest.approx(0.60653066)
+    assert weights[5] / weights[4] == pytest.approx(0.36787944)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"loss_group_sizes": [1, 5]},
+        {"loss_group_weights": [-1, 2]},
+        {"loss_group_weights": [0, 0]},
+        {"loss_group_weights": [1]},
+        {"loss_group_gammas": [3, 0]},
+        {"loss_group_gammas": [3]},
+        {"sample_from_anchor": False},
+        {"speculator_type": "dflash"},
+        {"per_position_loss_weight": "fixed-exp-decay"},
+    ],
+)
+def test_invalid_grouped_loss(override):
+    flat = {
+        "speculator_type": "dspark",
+        "block_size": 7,
+        "per_position_loss_weight": "grouped",
+        "loss_group_sizes": [1, 6],
+        "loss_group_weights": [45, 55],
+    }
+    with pytest.raises(ValueError, match="group"):
+        TrainConfig.from_flat(flat | override)

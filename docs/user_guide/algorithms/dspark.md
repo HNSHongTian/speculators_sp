@@ -34,6 +34,22 @@ DSpark defaults to `sample_from_anchor: True` -- the anchor and all mask positio
 
 All DFlash parameters (`--block-size`, `--max-anchors`, `--num-layers`, ...) apply unchanged.
 
+## Grouped position loss
+
+For DSpark with `sample_from_anchor=True`, add these options to a B7 training run to allocate 45% of the prediction loss weight to the first token and 55% to the remaining six positions.
+
+```bash
+--block-size 7 \
+  --dflash-decay-gamma 3 \
+  --per-position-loss-weight grouped \
+  --loss-group-sizes 1 6 \
+  --loss-group-weights 45 55
+```
+
+Group sizes must sum to the block size. Relative weights are normalized, so `45 55` and `0.45 0.55` are equivalent. For three groups, try sizes `1 3 3` with weights `45 40 15`, or sizes `1 2 4` with weights `45 35 20`. Optionally pass one positive `--loss-group-gammas` value per group to override the shared gamma within groups.
+
+Each group uses exponential decay from its first position. The full block retains the total weight of the original exponential schedule at `--dflash-decay-gamma`. Masked slots contribute zero without redistributing their weights. Confidence BCE and acceptance metrics keep their existing definitions. Compare first-position greedy accuracy and EAL against a fixed-decay run with the same initialization and training budget.
+
 ## Pretrained Models
 
 Pretrained DSpark speculator models are available on HuggingFace from the [RedHatAI speculator models collection](https://huggingface.co/collections/RedHatAI/speculator-models):
