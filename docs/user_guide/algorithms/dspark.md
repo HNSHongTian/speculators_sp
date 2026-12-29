@@ -34,6 +34,16 @@ DSpark defaults to `sample_from_anchor: True` -- the anchor and all mask positio
 
 All DFlash parameters (`--block-size`, `--max-anchors`, `--num-layers`, ...) apply unchanged.
 
+## MTP-style anchor fusion
+
+Use `--mtp-anchor-fusion` with DSpark and `sample_from_anchor=True`. For anchor index `a`, take the cached pre-norm final verifier state at `a - 1` and apply the frozen verifier final norm. The state at `a` supplies the training target and must never be an input to this branch. At document starts and padding the original embedding is retained.
+
+The anchor becomes `e + eh_proj(cat(enorm(e), hnorm(previous)))`. Both RMSNorms are trainable. The bias-free projection starts at zero. MASK embeddings and context features stay unchanged. This trains a residual input projection without loading a native MTP decoder. The same computation is required in the serving model before running the draft backbone.
+
+For an existing B7 draft, replace `--draft-config` with `--from-pretrained /path/to/b7`, add `--mtp-anchor-fusion` and choose a fresh `--save-path`. For a fresh draft, keep `--draft-config` and add the flag. Saved fusion checkpoints restore the branch automatically. Rank 0 logs `DSpark MTP anchor fusion enabled`.
+
+Start with all seven positions supervised and compare against a baseline continued from the same checkpoint, using a separate output directory for each run. Keep the data order, learning rate, update budget and loss schedule fixed. Track first-position accuracy and greedy EAL on the same validation anchors.
+
 ## Grouped position loss
 
 For DSpark with `sample_from_anchor=True`, add these options to a B7 training run to allocate 45% of the prediction loss weight to the first token and 55% to the remaining six positions.

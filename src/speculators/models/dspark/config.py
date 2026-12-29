@@ -4,7 +4,9 @@ from pydantic import Field
 
 from speculators import SpeculatorModelConfig
 from speculators.models.dflash.config import DFlashSpeculatorConfig
-from speculators.models.dspark.xing4 import Xing4DraftConfig  # noqa: F401 - register nested HF config
+from speculators.models.dspark.xing4 import (
+    Xing4DraftConfig,  # noqa: F401 - register nested HF config
+)
 
 __all__ = [
     "DSparkSpeculatorConfig",
@@ -26,6 +28,10 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         description="Model architectures that can load these weights",
     )
 
+    mtp_anchor_fusion: bool = Field(
+        default=False,
+        description="Fuse the previous verifier output into each anchor embedding.",
+    )
     xing4_init_layer_ids: list[int] | None = None
 
     sample_from_anchor: bool = Field(

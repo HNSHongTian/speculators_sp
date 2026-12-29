@@ -580,6 +580,10 @@ class DFlash2Args(_Group):
 class DSparkArgs(_Group):
     """DSpark-exclusive heads (sequential Markov head + confidence head)."""
 
+    mtp_anchor_fusion: bool = Field(
+        default=False,
+        description="Add zero-initialized residual MTP-style fusion to DSpark anchors.",
+    )
     loss_group_sizes: list[int] | None = Field(
         default=None,
         description="Contiguous DSpark prediction group sizes, e.g. 1 3 3.",
@@ -919,6 +923,16 @@ class TrainConfig(BaseSettings):
                 )
             if self.draft.draft_attn_impl != "sdpa":
                 raise ValueError("Use --draft-attn-impl sdpa for Xing4")
+
+    @model_validator(mode="after")
+    def _validate_anchor_fusion(self) -> "TrainConfig":
+        if self.dspark.mtp_anchor_fusion and (
+            self.speculator_type != "dspark" or self.dflash.sample_from_anchor is False
+        ):
+            raise ValueError(
+                "--mtp-anchor-fusion requires dspark with sample_from_anchor=True"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_grouped_loss(self) -> "TrainConfig":

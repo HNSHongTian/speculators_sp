@@ -600,12 +600,19 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         materialize_logits: bool = True,
         *,
         fused_linear: bool = False,
+        prepare_kwargs=None,
         correction_kwargs=None,
         loss_kwargs=None,
         **backbone_kwargs,
     ):
         inputs, layout = self.prepare_backbone_inputs(
-            hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
+            hidden_states,
+            input_ids,
+            loss_mask,
+            document_ids,
+            position_ids,
+            max_anchors,
+            **(prepare_kwargs or {}),
         )
         hidden = self.backbone(*inputs, **backbone_kwargs)
         logits = (

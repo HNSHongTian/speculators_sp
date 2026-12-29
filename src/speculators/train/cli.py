@@ -618,6 +618,17 @@ def build_draft_model(
 ) -> SpeculatorModel:
     """Build the model and report the initial weights before trainer resume."""
     model = _build_draft_model(args, model_class, t2d, d2t, draft_vocab_size)
+    # Upgrade only after loading the baseline so HF never initializes missing
+    # projection weights. A fusion checkpoint already owns its trained branch.
+    if getattr(args, "mtp_anchor_fusion", False) and args.from_pretrained:
+        model.enable_mtp_anchor_fusion()
+    if (
+        getattr(getattr(model, "config", None), "mtp_anchor_fusion", False)
+        and get_rank() == 0
+    ):
+        logger.info(
+            "DSpark MTP anchor fusion enabled (residual, previous verifier state)"
+        )
     verify = getattr(args, "verify_xing4_init", False)
     if getattr(getattr(model, "config", None), "xing4_init_layer_ids", None):
         if get_rank() == 0:

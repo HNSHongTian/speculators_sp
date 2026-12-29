@@ -59,7 +59,7 @@ def verifier(tmp_path, monkeypatch):
     return tmp_path, w
 
 
-def build(path, ids, checkpoint=None, *, verify=False):
+def build(path, ids, checkpoint=None, *, verify=False, fusion=False):
     argv = [
         "--verifier-name-or-path",
         str(path),
@@ -78,6 +78,8 @@ def build(path, ids, checkpoint=None, *, verify=False):
         "--draft-attn-impl",
         "sdpa",
     ]
+    if fusion:
+        argv.append("--mtp-anchor-fusion")
     if verify:
         argv.append("--verify-xing4-init")
     if ids:
@@ -272,3 +274,27 @@ def test_xing4_default_log_reports_fallback(verifier, caplog):
     assert "max_abs_diff" not in caplog.text
     with pytest.raises(ValueError, match="Unexpected final norm source"):
         build(path, [19, 28, 37], verify=True)
+
+
+def test_mtp_anchor_fusion_checkpoint(verifier):
+    path, _ = verifier
+    ids = [19, 28, 37]
+    baseline = build(path, ids)
+    baseline.save_pretrained(path / "base")
+    model = build(path, None, path / "base", fusion=True)
+    assert model.config.mtp_anchor_fusion
+    proj = model.anchor_fusion.eh_proj.weight
+    assert torch.count_nonzero(proj) == 0
+    step(model)
+    assert torch.isfinite(proj.grad).all()
+    assert proj.grad.abs().sum() > 0
+    torch.optim.SGD(model.parameters(), lr=0.01).step()
+    model.save_pretrained(path / "fused")
+    restored = build(path, None, path / "fused")
+    torch.testing.assert_close(restored.anchor_fusion.eh_proj.weight, proj)
+    step(restored)
+    for param in restored.anchor_fusion.parameters():
+        assert param.grad is not None
+        assert torch.isfinite(param.grad).all()
+    fresh = build(path, ids, fusion=True)
+    assert torch.count_nonzero(fresh.anchor_fusion.eh_proj.weight) == 0

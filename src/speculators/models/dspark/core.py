@@ -27,6 +27,23 @@ __all__ = [
 ]
 
 
+class MTPAnchorFusion(torch.nn.Module):
+    """Residual MTP input projection. Only the anchor consumes this branch."""
+
+    def __init__(self, hidden_size: int, eps: float):
+        super().__init__()
+        self.enorm = Xing4RMSNorm(hidden_size, eps)
+        self.hnorm = Xing4RMSNorm(hidden_size, eps)
+        self.eh_proj = torch.nn.Linear(2 * hidden_size, hidden_size, bias=False)
+        torch.nn.init.zeros_(self.eh_proj.weight)
+
+    def forward(self, anchor, previous):
+        features = torch.cat((self.enorm(anchor), self.hnorm(previous)), dim=-1)
+        return anchor + self.eh_proj(features.to(self.eh_proj.weight.dtype)).to(
+            anchor.dtype
+        )
+
+
 @SpeculatorModel.register("dspark")
 class DSparkDraftModel(DFlashDraftModel):
     """DFlash backbone plus a Markov logit-bias head and a confidence head.
@@ -138,6 +155,21 @@ class DSparkDraftModel(DFlashDraftModel):
             )
             self.confidence_head = ConfidenceHead(input_dim)
 
+        self.anchor_fusion: MTPAnchorFusion | None = None
+        if config.mtp_anchor_fusion:
+            self.enable_mtp_anchor_fusion()
+
+    def enable_mtp_anchor_fusion(self) -> None:
+        """Upgrade a loaded baseline without reinitializing a trained fusion."""
+        if not self.config.sample_from_anchor:
+            raise ValueError("MTP anchor fusion requires sample_from_anchor=True")
+        if self.anchor_fusion is None:
+            cfg = self.config.transformer_layer_config
+            self.anchor_fusion = MTPAnchorFusion(cfg.hidden_size, cfg.rms_norm_eps).to(
+                self.backbone.fc.weight
+            )
+            self.config.mtp_anchor_fusion = True
+
     @classmethod
     def from_training_args(
         cls,
@@ -152,6 +184,7 @@ class DSparkDraftModel(DFlashDraftModel):
         config = DSparkSpeculatorConfig(
             **cls._build_base_config_kwargs("dspark", verifier_config, **kwargs),
             xing4_init_layer_ids=kwargs.get("xing4_init_layer_ids"),
+            mtp_anchor_fusion=kwargs.get("mtp_anchor_fusion", False),
             markov_rank=kwargs.get("markov_rank", 256),
             markov_head_type=kwargs.get("markov_head_type", "vanilla"),
             enable_confidence_head=(
@@ -209,10 +242,39 @@ class DSparkDraftModel(DFlashDraftModel):
         document_ids: torch.Tensor,
         position_ids: torch.Tensor | None = None,
         max_anchors: int = 512,
+        *,
+        verifier_last_hidden_states: torch.Tensor | None = None,
     ) -> tuple[BackboneInputs, BlockLayout]:
         inputs, layout = super().prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
         )
+        if self.anchor_fusion is not None:
+            if (
+                verifier_last_hidden_states is None
+                or verifier_last_hidden_states.shape[:2] != input_ids.shape
+            ):
+                raise ValueError(
+                    "MTP anchor fusion requires full-sequence verifier states"
+                )
+            # DSpark shards auxiliary context under SP, but the verifier target
+            # states and document IDs retain global sequence coordinates.
+            a = layout.anchor_positions
+            prev = (a - 1).clamp_min(0)
+            docs = document_ids[:, a]
+            valid = (a > 0) & (docs >= 0) & (document_ids[:, prev] == docs)
+            # The state at a predicts the supervised token. Never feed it back.
+            # The cache is pre-final-norm, just as in _build_targets.
+            previous = verifier_last_hidden_states[:, prev].detach()
+            previous = self.verifier_norm(previous.masked_fill(~valid.unsqueeze(-1), 0))
+            tokens = inputs.token_embeddings
+            anchor = tokens[:, :: self.block_size]
+            fused = self.anchor_fusion(anchor, previous)
+            updated = tokens.clone()
+            updated[:, :: self.block_size] = torch.where(
+                valid.unsqueeze(-1), fused, anchor
+            )
+            inputs = inputs._replace(token_embeddings=updated)
+
         # Each slot predicts its target token, which is one position later when
         # sampling from the anchor. Once a block reaches a non-target token,
         # later supervised spans must start from their own anchors.
@@ -259,6 +321,11 @@ class DSparkDraftModel(DFlashDraftModel):
             max_anchors=max_anchors,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
+            prepare_kwargs=(
+                {"verifier_last_hidden_states": verifier_last_hidden_states}
+                if self.anchor_fusion is not None
+                else None
+            ),
             loss_kwargs={
                 "confidence_head_alpha": confidence_head_alpha,
                 "grouped_weights": grouped_weights,
