@@ -8,6 +8,7 @@ from transformers import Qwen3Config
 from speculators import VerifierConfig
 from speculators.models.dflash import DFlashDraftModel, DFlashSpeculatorConfig
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
+from tests.unit.models.test_dflash_family_contracts import make_contract_model
 
 
 def _lengths_to_document_ids(lengths, total_seq_len):
@@ -142,7 +143,7 @@ def test_create_mask_each_query_sees_its_own_block():
 
 @pytest.mark.parametrize("is_causal", [False, True])
 @pytest.mark.parametrize("anchor", [2, 7, 12])
-@pytest.mark.parametrize("window", [8, 16])
+@pytest.mark.parametrize("window", [1, 4, 8, 16])
 @pytest.mark.parametrize("lengths", [[20], [10, 10]])
 def test_sliding_window_matches_serving(anchor, window, is_causal, lengths):
     """The prefix and synthetic keys share the FlashAttention per-query window."""
@@ -175,6 +176,27 @@ def test_sliding_window_matches_serving(anchor, window, is_causal, lengths):
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"sliding_window": 4},
+        {"use_sliding_window": False, "sliding_window": 4},
+        {"use_sliding_window": True, "sliding_window": None},
+        {"use_sliding_window": True, "sliding_window": 0},
+        {"use_sliding_window": True, "sliding_window": -1},
+    ],
+)
+def test_invalid_sliding_config_cannot_silently_disable_window(settings):
+    with pytest.raises(ValueError, match="sliding_attention.*positive integer"):
+        make_contract_model(
+            "dspark",
+            sample_from_anchor=True,
+            use_mla=True,
+            layer_types=["sliding_attention"],
+            **settings,
+        )
+
+
 @pytest.mark.parametrize("is_causal", [None, False, True])
 @pytest.mark.parametrize("non_causal", [False, True])
 def test_saved_causality_preserves_legacy_layer_masks(is_causal, non_causal):
@@ -187,6 +209,7 @@ def test_saved_causality_preserves_legacy_layer_masks(is_causal, non_causal):
         num_key_value_heads=1,
         head_dim=4,
         vocab_size=16,
+        use_sliding_window=True,
         sliding_window=4,
         layer_types=["sliding_attention", "full_attention"],
     )

@@ -8,6 +8,7 @@ Tests:
   1. All-to-all round-trip: scatter then gather recovers the original tensor.
   2. Attention equivalence: SP attention output matches direct full attention.
   3. Gradient equivalence: gradients through SP match gradients without SP.
+  4. DSpark updates with GQA and five-layer MLA + SWA, including cross-rank windows.
 """
 
 from __future__ import annotations
@@ -171,6 +172,56 @@ def check_gradient_equivalence(sp_size, rank, device):
     return q_max < tolerance
 
 
+def check_npu_window_exchange(sp_size, rank, device):
+    """Compare compact, padded BF16 BNSD tiles with a dense FP32 reference."""
+    from speculators.models.attention import _attention_tile
+    from speculators.models.dflash.attention import (
+        AnchorWindowMask,
+        create_anchor_block_mask_mod,
+    )
+    from speculators.train.sequence_parallel import dflash_flex_attention_forward
+
+    ctx, block, window = 256, 7, 32
+    anchors = torch.tensor([4, 60, 70, 121, 129, 134, 201, 0], device=device)
+    docs = torch.zeros(ctx, device=device, dtype=torch.long)
+    mask, nq, nk = create_anchor_block_mask_mod(docs, ctx, anchors, block, True, window)
+    plan = AnchorWindowMask(mask, anchors, ctx, block, window)
+    qi = torch.arange(nq, device=device)
+    zero = qi.new_zeros(())
+    allowed = mask(zero, zero, qi[:, None], torch.arange(nk, device=device)[None, :])
+    rng = torch.Generator().manual_seed(123)
+    full = [
+        torch.randn(1, 8, n, 64, generator=rng).to(device, torch.bfloat16)
+        for n in (nq, nk, nk)
+    ]
+
+    def local(tensor):
+        if tensor.size(2) == nq:
+            return tensor.chunk(sp_size, dim=2)[rank]
+        context, noise = tensor.split([ctx, nq], dim=2)
+        return torch.cat(
+            (context.chunk(sp_size, dim=2)[rank], noise.chunk(sp_size, dim=2)[rank]),
+            dim=2,
+        )
+
+    reference = [t.float().requires_grad_() for t in full]
+    inputs = [local(t).contiguous().requires_grad_() for t in full]
+    scale = 48**-0.5
+    q_full, k_full, v_full = reference
+    expected = _attention_tile(q_full, k_full, v_full, allowed, scale)
+    q, k, v = inputs
+    actual, _ = dflash_flex_attention_forward(
+        torch.nn.Identity(), q, k, v, plan, scaling=scale
+    )
+    actual = actual.transpose(1, 2)
+    torch.testing.assert_close(actual.float(), local(expected), atol=0.03, rtol=0.03)
+    grad = torch.randn(expected.shape, generator=rng).to(device, torch.bfloat16)
+    expected_grads = torch.autograd.grad(expected, reference, grad.float())
+    actual_grads = torch.autograd.grad(actual, inputs, local(grad))
+    for got, want in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(got.float(), local(want), atol=0.05, rtol=0.05)
+
+
 def check_dspark_training(device, *, fsdp=False, mla_swa=False):
     """Compare one optimizer update with the unsharded packed training step."""
     from speculators.losses import resolve_loss_config
@@ -179,15 +230,21 @@ def check_dspark_training(device, *, fsdp=False, mla_swa=False):
 
     sp_size = distributed.get_sp_size()
     rank = distributed.get_sp_rank()
-    options = {}
+    options: dict[str, object] = {"num_attention_heads": max(2, sp_size)}
     if mla_swa:
-        options = {
-            "use_mla": True,
-            "mla_v_head_dim": 6,
-            "use_sliding_window": True,
-            "sliding_window": 8,
-            "layer_types": ["sliding_attention"],
-        }
+        options.update(
+            {
+                "num_hidden_layers": 5,
+                "block_size": 7,
+                "use_mla": True,
+                "mla_qk_nope_head_dim": 8,
+                "mla_qk_rope_head_dim": 4,
+                "mla_v_head_dim": 8,
+                "use_sliding_window": True,
+                "sliding_window": 8,
+                "layer_types": ["sliding_attention"] * 5,
+            }
+        )
     model = make_contract_model("dspark", sample_from_anchor=True, **options)
     if mla_swa:
         assert model.layers[0].self_attn.sliding_window == 8
@@ -218,9 +275,18 @@ def check_dspark_training(device, *, fsdp=False, mla_swa=False):
         .to(device),
         "position_ids": (torch.arange(seq_len) % 64).unsqueeze(0).to(device),
     }
+    if mla_swa:
+        # One document crosses the SP=2 boundary at 64. Select exactly seven
+        # anchors so the last block is padding and the window at 65 spans ranks.
+        batch["document_ids"].zero_()
+        batch["position_ids"] = torch.arange(seq_len, device=device).unsqueeze(0)
+        batch["loss_mask"].zero_()
+        batch["loss_mask"][:, 63:70] = 1
     loss_kwargs = {
         "max_anchors": 8,
-        "loss_config": resolve_loss_config("ce", "eager"),
+        "loss_config": resolve_loss_config(
+            '{"ce": 0.1, "tv": 0.9}' if mla_swa else "ce", "eager"
+        ),
     }
     # Seed immediately before each forward to use the same sampled anchors.
     if device.type == "npu":
@@ -267,11 +333,14 @@ def check_dspark_training(device, *, fsdp=False, mla_swa=False):
 def main():
     from speculators.train.distributed import _init_sp_process_groups
 
-    if os.environ.get("SPECULATORS_SP_TEST_DEVICE") == "npu":
+    require_npu = os.environ.get("SPECULATORS_SP_TEST_DEVICE") == "npu"
+    if require_npu:
         import torch_npu  # type: ignore[import-not-found]  # noqa: F401
 
     local_rank = int(os.environ["LOCAL_RANK"])
     accelerator = torch.accelerator.current_accelerator(check_available=True)
+    if require_npu and (accelerator is None or accelerator.type != "npu"):
+        raise RuntimeError("NPU validation requested but no active NPU was detected")
     device = (
         torch.device(accelerator.type, local_rank)
         if accelerator
@@ -294,8 +363,11 @@ def main():
             check_dspark_training(device),
             check_dspark_training(device, mla_swa=True),
         )
+        if device.type == "npu":
+            check_npu_window_exchange(world_size, rank, device)
         if accelerator is not None and os.environ.get("SPECULATORS_SP_TEST_FSDP"):
             check_dspark_training(device, fsdp=True)
+            check_dspark_training(device, fsdp=True, mla_swa=True)
         if not all(checks):
             raise AssertionError("Ulysses equivalence check failed")
         if rank == 0:

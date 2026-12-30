@@ -26,6 +26,21 @@ class DFlashBackbone(nn.Module):
     ) -> None:
         super().__init__()
         configure_mla(tl_config)
+        layer_types = getattr(tl_config, "layer_types", None) or []
+        self.sliding_window_indices = [
+            i for i, kind in enumerate(layer_types) if kind == "sliding_attention"
+        ]
+        if self.sliding_window_indices:
+            # Qwen3Config clears the window when use_sliding_window is false.
+            # A missing effective window would silently disable both the prefix
+            # limit and the default causal mask for the draft block.
+            window = getattr(tl_config, "sliding_window", None)
+            if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
+                raise ValueError(
+                    "sliding_attention layers require a positive integer "
+                    "sliding_window. Set use_sliding_window=true in the Qwen3 "
+                    "draft config or use full_attention layers explicitly."
+                )
         self.layers = nn.ModuleList(
             [
                 self.decoder_layer_class(
@@ -36,13 +51,6 @@ class DFlashBackbone(nn.Module):
                 for layer_idx in range(tl_config.num_hidden_layers)
             ]
         )
-        self.sliding_window_indices = [
-            i
-            for i, layer_type in enumerate(
-                getattr(tl_config, "layer_types", None) or []
-            )
-            if layer_type == "sliding_attention"
-        ]
 
         self.norm = Qwen3RMSNorm(
             tl_config.hidden_size,

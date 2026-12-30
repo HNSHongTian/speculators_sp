@@ -146,11 +146,16 @@ def test_cached_decoding_matches_full_sequence_and_stores_latents(backend):
     assert cache.get_seq_length() == 3
 
 
-def _model(use_mla=True, family="dspark", layer_types=None):
+def _model(use_mla=True, family="dspark", layer_types=None, *, sliding_window=None):
     tl_config = _config(use_mla=use_mla)
     if layer_types is not None:
         values = tl_config.to_dict()
-        values.pop("use_mla")
+        if sliding_window is None:
+            values.pop("use_mla")
+        else:
+            # SWA uses the global MLA flag, leaving layer types for mask selection.
+            values.update(use_sliding_window=True, sliding_window=sliding_window)
+        values["num_hidden_layers"] = len(layer_types)
         values["layer_types"] = layer_types
         tl_config = transformer_config_from_dict(values)
         tl_config._attn_implementation = "sdpa"

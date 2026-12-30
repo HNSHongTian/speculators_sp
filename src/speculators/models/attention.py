@@ -157,11 +157,10 @@ def flex_attention_forward(
 
 def run_flex_attention(query, key, value, attention_mask, scaling):
     """Run packed attention on tensors already laid out by head."""
-    query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
     if query.device.type == "npu":
-        mask_mod = getattr(attention_mask, "mask_mod", attention_mask)
-        return _npu_packed_attention(query, key, value, mask_mod, scaling)
+        return _npu_packed_attention(query, key, value, attention_mask, scaling)
 
+    query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
     return _compiled_flex_attention(
         query,
         key,
@@ -177,10 +176,22 @@ def run_flex_attention(query, key, value, attention_mask, scaling):
 @torch.compiler.disable
 def _npu_packed_attention(query, key, value, mask_mod, scaling):
     """Fuse attention over bounded query tiles and recompute masks in backward."""
-    import torch_npu  # type: ignore[import-not-found]  # noqa: PLC0415
+    from speculators.models.dflash.attention import AnchorWindowMask  # noqa: PLC0415
 
     if scaling is None:
         scaling = query.shape[-1] ** -0.5
+    if isinstance(mask_mod, AnchorWindowMask):
+        # Keep strided projections as views until each tile packs its own KV.
+        return mask_mod.attend(
+            query,
+            key,
+            value,
+            lambda q, k, v, allowed: _npu_attention_tile(
+                q, k, v, allowed, scaling, align_window=True
+            ),
+        )
+    query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
+    mask_mod = getattr(mask_mod, "mask_mod", mask_mod)
     kv_indices = torch.arange(key.shape[2], device=key.device)
     scores_per_query = query.shape[0] * query.shape[1] * key.shape[2]
     tile_size = min(128, max(16, (_NPU_TILE_MAX_SCORES // scores_per_query) // 16 * 16))
@@ -191,26 +202,7 @@ def _npu_packed_attention(query, key, value, mask_mod, scaling):
             q_indices = torch.arange(start, start + q.shape[2], device=q.device)
             zero = q_indices.new_zeros(())
             allowed = mask_mod(zero, zero, q_indices[:, None], kv_indices[None, :])
-        # The BNSD kernel on some CANN releases supports only aligned
-        # lengths up to 32K. Keep the same bounded query tile for other shapes.
-        if (
-            k.shape[2] <= _NPU_FUSED_MAX_KV_LENGTH
-            and k.shape[2] % 16 == 0
-            and q.shape[2] % 16 == 0
-            and q.shape[-1] in (64, 80, 96, 120, 128, 256)
-        ):
-            return torch_npu.npu_fusion_attention(
-                q.to(v.dtype).contiguous(),
-                k.to(v.dtype).contiguous(),
-                v,
-                q.shape[1],
-                "BNSD",
-                atten_mask=None if allowed is None else ~allowed,
-                scale=scaling,
-                keep_prob=1.0,
-                sparse_mode=0,
-            )[0]
-        return _attention_tile(q, k, v, allowed, scaling)
+        return _npu_attention_tile(q, k, v, allowed, scaling)
 
     return torch.cat(
         [
@@ -219,6 +211,54 @@ def _npu_packed_attention(query, key, value, mask_mod, scaling):
         ],
         dim=2,
     )
+
+
+def _npu_attention_tile(q, k, v, allowed, scaling, *, align_window=False):
+    """Use aligned BNSD inputs for compact windows, including short tail tiles."""
+    q_len, kv_len = q.size(2), k.size(2)
+    q_pad, kv_pad = -q_len % 16, -kv_len % 16
+    # Some CANN releases only support aligned lengths up to 32K.
+    if (
+        kv_len + kv_pad <= _NPU_FUSED_MAX_KV_LENGTH
+        and (align_window or not (q_pad or kv_pad))
+        and q.shape[-1] in (64, 80, 96, 120, 128, 256)
+    ):
+        import torch_npu  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        if q_pad:
+            q = torch.nn.functional.pad(q, (0, 0, 0, q_pad))
+            # Reuse a valid mask row so discarded queries never see all -inf.
+            allowed = torch.cat((allowed, allowed[-1:].expand(q_pad, -1)), dim=0)
+        if kv_pad:
+            k = torch.nn.functional.pad(k, (0, 0, 0, kv_pad))
+            v = torch.nn.functional.pad(v, (0, 0, 0, kv_pad))
+            allowed = torch.nn.functional.pad(allowed, (0, kv_pad), value=False)
+        return torch_npu.npu_fusion_attention(
+            q.to(v.dtype).contiguous(),
+            k.to(v.dtype).contiguous(),
+            v.contiguous(),
+            q.shape[1],
+            "BNSD",
+            atten_mask=None if allowed is None else ~allowed,
+            scale=scaling,
+            keep_prob=1.0,
+            sparse_mode=0,
+        )[0][:, :, :q_len]
+
+    if align_window:
+        # Very wide windows can exceed the score budget even after KV cropping.
+        rows = max(1, _NPU_TILE_MAX_SCORES // (q.size(0) * q.size(1) * kv_len))
+        if rows < q_len:
+            return torch.cat(
+                [
+                    _attention_tile(part, k, v, mask, scaling)
+                    for part, mask in zip(
+                        q.split(rows, dim=2), allowed.split(rows), strict=True
+                    )
+                ],
+                dim=2,
+            )
+    return _attention_tile(q, k, v, allowed, scaling)
 
 
 def _attention_tile(query, key, value, allowed, scaling):

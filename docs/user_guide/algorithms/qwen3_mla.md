@@ -86,7 +86,8 @@ DSpark/DFlash/P-EAGLE 默认 draft 架构为 Qwen3；EAGLE3 需要同时指定 `
 
 与实现对应的几个要点：
 
-- 滑动窗口取值：每个 `Qwen3MLAAttention` 在自己的层标签为 `"sliding_attention"` 时直接使用 `config.sliding_window` 作为 mask 窗口，DSpark/DFlash 也按 `layer_types` 选出 `sliding_window_indices` 并给这些层传滑动窗口 mask。 draft 不读取 `use_sliding_window`，它只为与 HF 配置保持一致，真正生效的是 正整数 `sliding_window`；写成 `null` 会让这些层退化为 full attention。
+- 在 Qwen3 配置文件中同时指定 `"use_sliding_window": true` 和正整数 `sliding_window`。缺少开关时，Transformers 可能把窗口重置为 `null`。DSpark/DFlash 初始化时会拒绝有效窗口为空或非正整数的 `sliding_attention` 层。旧检查点应先核对原训练配置，避免把按全注意力训练的层误改为滑窗层。
+- 窗口包含当前位置。因果模式下，每个查询最多看到此前的 `sliding_window - 1` 个位置和自己，草稿块内也遵循相同的窗口距离限制。非因果模式允许块内双向注意力，仍然限制距离。不同文档、不同草稿块始终隔离。
 - MLA 维度：示例中的数值与默认推导一致（KV latent 512、NoPE 64、RoPE 64、 Value 128）；`"mla_q_lora_rank": null` 表示 Query 直接投影，不做低秩压缩。 省略这些字段时 `configure_mla` 会按同样的规则补齐并保存。
 - RoPE：五层全部使用 MLA，因此共享一份按 `mla_qk_rope_head_dim` 生成的 MLA RoPE，不再逐层创建 `Qwen3RotaryEmbedding`。
 - 命令行等价写法（不使用 `--draft-config`）为 `--draft-use-mla --sliding-window 2048`，并保持 `--full-attention-indices` 为默认空列表（默认即把所有 draft 层标为 `sliding_attention`）。
@@ -104,6 +105,19 @@ DSpark/DFlash/P-EAGLE 默认 draft 架构为 Qwen3；EAGLE3 需要同时指定 `
 总进程数、序列长度、查询头数和最大锚点数都应能被 SP 大小整除。MLA 在通信前展开 KV，分别交换上下文和草稿块，再按全局顺序应用滑窗掩码。训练通信量应按展开后的 KV 估算。
 
 使用 `--from-pretrained` 时，MLA 和滑窗设置来自检查点。保留 `--sp-size 2` 和 `--draft-attn-impl simple_flex_attention`，省略构建解码器的参数。已有 GQA 权重不能直接用作 MLA 权重。
+
+### 昇腾 NPU 上验证 MLA + SWA + SP
+
+使用 `simple_flex_attention` 时，NPU 在全局锚点上对相邻草稿块分组。每组只取覆盖这些窗口的连续上下文和本组草稿 KV，按全局位置生成精确掩码。支持的形状对齐后使用 BNSD 融合算子，其他形状在裁剪后的 KV 上分块计算。此优化减少注意力计算范围，仍需展开 MLA 的 KV 并进行 SP 通信。
+
+在已安装 Speculators、torch_npu 和配套 CANN 的环境中，从仓库根目录执行双卡测试，无需启动 vLLM 或准备模型权重。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1 SPECULATORS_SP_TEST_DEVICE=npu \
+  torchrun --standalone --nproc-per-node=2 -m tests.integration.test_sp_correctness
+```
+
+测试对比五层 DSpark 使用 SP=2 和单进程时的 CE + TV 损失及更新后参数，覆盖跨卡滑窗和填充锚点。另用 BF16 检查通信后对齐的滑窗算子输出和梯度。成功时 rank 0 输出 `All tests passed.`。实际显存和吞吐需另用目标序列长度、批量及模型配置测量。
 
 ## 配置文件和 checkpoint
 

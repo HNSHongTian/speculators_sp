@@ -1524,7 +1524,6 @@ class DSparkOfflineRunner:
                 anchor_positions=anchor_positions,
                 device=self.device,
                 sliding_window=draft.sliding_window,
-                sliding_window_non_causal=draft.sliding_window_non_causal,
             )
 
         mask_token_ids = torch.full(

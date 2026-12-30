@@ -37,7 +37,8 @@ def checkpoint_factory(tmp_path):
     target.save_pretrained(target_path)
 
     def make(layout, dtype="float32", sample_from_anchor="true"):
-        draft = _model(layer_types=layout).eval()
+        window = 4 if "sliding_attention" in layout else None
+        draft = _model(layer_types=layout, sliding_window=window).eval()
         draft_path = tmp_path / "draft"
         # Stale training path must be replaced by the evaluation target path.
         draft.config.speculators_config.verifier.name_or_path = (
@@ -91,7 +92,10 @@ def test_shared_loader_restores_structure_weights_and_dtype(
         assert "kv_rank=4" in caplog.text
 
 
-@pytest.mark.parametrize("layout", [["mla", "mla"], ["full_attention", "mla"]])
+@pytest.mark.parametrize(
+    "layout",
+    [["mla", "mla"], ["full_attention", "mla"], ["sliding_attention"] * 5],
+)
 @pytest.mark.parametrize("mode", ["token", "tree"])
 @pytest.mark.parametrize("patched", [False, True])
 @pytest.mark.parametrize("sample_from_anchor", ["true", "false"])
@@ -133,6 +137,29 @@ def test_mla_decoding_matches_target_greedy(
     assert len(actual.proposal_lengths) > 1, "Exercise prefix growth and cache updates"
     assert actual.num_output_tokens == args.max_new_tokens
     torch.testing.assert_close(actual.output_ids, expected.output_ids, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["sdpa", "eager"])
+def test_mla_swa_excludes_old_context_after_reload(checkpoint_factory, backend):
+    target, args = checkpoint_factory(["sliding_attention"] * 5)
+    args.draft_attn_impl = backend
+    module = _load_module()
+    draft = module.load_dspark_draft(args)
+    assert draft.backbone.sliding_window_indices == list(range(5))
+    assert all(isinstance(layer.self_attn, Qwen3MLAAttention) for layer in draft.layers)
+    assert draft.sliding_window == 4
+    runner = module.DSparkOfflineRunner(target, draft, None, args)
+    hidden = torch.randn(1, 8, 16)
+    ids = torch.arange(9).unsqueeze(0)
+    # For anchor 8, the earliest visible context position is 5 (window 4).
+    with torch.inference_mode():
+        expected, _ = runner._single_anchor_backbone(hidden, ids, 8)
+        hidden[:, :5] = torch.randn_like(hidden[:, :5])
+        actual, _ = runner._single_anchor_backbone(hidden, ids, 8)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        hidden[:, 5] = torch.randn_like(hidden[:, 5])
+        changed, _ = runner._single_anchor_backbone(hidden, ids, 8)
+        assert not torch.equal(changed[:, 0], expected[:, 0])
 
 
 def test_ep_loader_accepts_all_mla_checkpoint(checkpoint_factory):

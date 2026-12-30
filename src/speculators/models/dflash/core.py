@@ -12,7 +12,10 @@ from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
 from speculators.models.components import BackboneInputs, BlockLayout
 from speculators.models.dflash import DFlashSpeculatorConfig
-from speculators.models.dflash.attention import create_anchor_block_mask_mod
+from speculators.models.dflash.attention import (
+    AnchorWindowMask,
+    create_anchor_block_mask_mod,
+)
 from speculators.models.dflash.backbone import DFlashBackbone
 from speculators.models.dflash.metrics import (
     compute_metrics,
@@ -381,6 +384,14 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             sliding_window=sliding_window,
         )
         if device.type == "npu" and self._attn_impl == "simple_flex_attention":
+            if sliding_window is not None:
+                return AnchorWindowMask(
+                    mask_mod,
+                    anchor_positions,
+                    total_seq_len,
+                    self.block_size,
+                    sliding_window,
+                )
             return mask_mod
         return self._create_mask_fn(
             mask_mod,

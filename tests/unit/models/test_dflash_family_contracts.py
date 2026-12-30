@@ -50,14 +50,22 @@ def legacy_name(name, recipe):
     return name.removeprefix("backbone.")
 
 
-def make_contract_model(recipe, sample_from_anchor, **decoder_options):
+def make_contract_model(
+    recipe,
+    sample_from_anchor,
+    *,
+    block_size=4,
+    num_hidden_layers=1,
+    num_attention_heads=2,
+    **decoder_options,
+):
     model_class, config_class, extra = RECIPES[recipe]
     config = config_class(
         transformer_layer_config=Qwen3Config(
             hidden_size=16,
             intermediate_size=32,
-            num_hidden_layers=1,
-            num_attention_heads=2,
+            num_hidden_layers=num_hidden_layers,
+            num_attention_heads=num_attention_heads,
             num_key_value_heads=1,
             head_dim=8,
             vocab_size=32,
@@ -65,13 +73,15 @@ def make_contract_model(recipe, sample_from_anchor, **decoder_options):
             **decoder_options,
         ),
         draft_vocab_size=32,
-        block_size=4,
+        block_size=block_size,
         aux_hidden_state_layer_ids=[0, 1],
         mask_token_id=0,
         sample_from_anchor=sample_from_anchor,
         speculators_config=SpeculatorsConfig(
             algorithm=recipe,
-            proposal_methods=[GreedyTokenProposalConfig(speculative_tokens=3)],
+            proposal_methods=[
+                GreedyTokenProposalConfig(speculative_tokens=block_size - 1)
+            ],
             default_proposal_method="greedy",
             verifier=VerifierConfig(name_or_path=None, architectures=[]),
         ),

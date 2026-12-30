@@ -1,7 +1,113 @@
+from collections.abc import Callable
+from typing import NamedTuple
+
 import torch
 from torch.nn.attention.flex_attention import (
     or_masks,
 )
+from torch.utils.checkpoint import checkpoint
+
+
+class _WindowTile(NamedTuple):
+    query_start: int
+    query_end: int
+    context_start: int
+    context_end: int
+
+
+class AnchorWindowMask:
+    """Global DFlash windows for packed NPU attention, shared across layers."""
+
+    def __init__(
+        self,
+        mask_mod: Callable,
+        anchors: torch.Tensor,
+        context_length: int,
+        block_size: int,
+        window: int,
+    ):
+        self.mask_mod = mask_mod
+        self.context_length = context_length
+        self.query_length = anchors.numel() * block_size
+        # Transfer the small list once per batch, before slicing anchors for SP.
+        # Adjacent anchors share most of their prefix. Limit their span so a
+        # gap between documents or trailing padding never pulls in the full KV.
+        positions = anchors.tolist()
+        max_span = min(window // 2, 4096)
+        blocks_per_tile = max(1, 128 // block_size)
+        self.tiles: list[_WindowTile] = []
+        first = 0
+        while first < len(positions):
+            low = high = positions[first]
+            end = first + 1
+            while end < min(first + blocks_per_tile, len(positions)):
+                pos = positions[end]
+                if max(high, pos) - min(low, pos) > max_span:
+                    break
+                low, high = min(low, pos), max(high, pos)
+                end += 1
+            self.tiles.append(
+                _WindowTile(
+                    first * block_size, end * block_size, max(0, low - window + 1), high
+                )
+            )
+            first = end
+
+    def attend(self, query, key, value, kernel):
+        """Apply after Ulysses has restored [global context | global noise]."""
+        ctx = self.context_length
+        if (
+            query.size(2) != self.query_length
+            or key.size(2) != ctx + self.query_length
+            or value.size(2) != key.size(2)
+        ):
+            raise ValueError(
+                "Windowed attention requires global context and draft blocks"
+            )
+
+        # Split once, rather than backpropagating a full-length slice gradient
+        # for every tile. Overlapping windows reuse the same split views.
+        boundaries = {0, ctx}
+        for tile in self.tiles:
+            boundaries.update(
+                (tile.context_start, tile.context_end, ctx + tile.query_end)
+            )
+        offsets = sorted(boundaries)
+        index = {offset: i for i, offset in enumerate(offsets)}
+        sizes = [b - a for a, b in zip(offsets[:-1], offsets[1:], strict=True)]
+        keys, values = key.split(sizes, dim=2), value.split(sizes, dim=2)
+        queries = query.split([t.query_end - t.query_start for t in self.tiles], dim=2)
+
+        def attend_tile(q, k_parts, v_parts, tile):
+            start, end, left, right = tile
+            qi = torch.arange(start, end, device=q.device)
+            ki = torch.cat(
+                (
+                    torch.arange(left, right, device=q.device),
+                    qi + ctx,
+                )
+            )
+            zero = qi.new_zeros(())
+            allowed = self.mask_mod(zero, zero, qi[:, None], ki[None, :])
+            return kernel(
+                q, torch.cat(k_parts, dim=2), torch.cat(v_parts, dim=2), allowed
+            )
+
+        outputs = []
+        for q, tile in zip(queries, self.tiles, strict=True):
+            prefix = slice(index[tile.context_start], index[tile.context_end])
+            noise = index[ctx + tile.query_start]
+            outputs.append(
+                checkpoint(
+                    attend_tile,
+                    q,
+                    keys[prefix] + (keys[noise],),
+                    values[prefix] + (values[noise],),
+                    tile,
+                    use_reentrant=False,
+                )
+            )
+        return torch.cat(outputs, dim=2)
 
 
 def create_anchor_block_mask_mod(
@@ -91,6 +197,8 @@ def create_anchor_block_mask_mod(
         kv_block = (kv_idx - total_seq_len) // block_size
 
         same = kv_is_block & (q_block == kv_block)
+        if sliding_window is not None:
+            same = same & ((kv_idx - total_seq_len - q_idx).abs() < sliding_window)
         if is_causal:
             same = same & (kv_idx <= q_idx + total_seq_len)
         return same
