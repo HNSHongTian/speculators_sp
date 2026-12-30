@@ -7,7 +7,7 @@ export OMP_PROC_BIND=false OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 VE_OMP_NUM_THREAD
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export TASK_QUEUE_ENABLE=2 ACLNN_CACHE_LIMIT=100000
 export NPU_ASD_ENABLE=0 ASCEND_LAUNCH_BLOCKING=0
-export NO_PROXY=localhost,127.0.0.1,80.5.5.45,80.5.5.44,80.5.5.54
+export NO_PROXY="localhost,127.0.0.1,80.5.5.45,80.5.5.44,80.5.5.54,10.127.10.116,10.127.10.142,10.127.10.101,10.127.10.129${NO_PROXY:+,$NO_PROXY}${no_proxy:+,$no_proxy}"
 export no_proxy="$NO_PROXY"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/hs_connectors/src${PYTHONPATH:+:$PYTHONPATH}"
