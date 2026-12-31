@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +140,22 @@ def verify_applied_ep_state(
     return applied_style_counts, grouped_parameters
 
 
+@contextmanager
+def _cpu_load_slot():
+    """Limit simultaneous CPU staging across independent local EP jobs."""
+    lock = os.environ.get("DSPARK_EP_LOAD_LOCK")
+    if not lock:
+        yield
+        return
+
+    import fcntl
+
+    # Never wait for another EP rank while holding the lock.
+    with open(lock, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def load_expert_parallel_target(
     *,
     model_path: Path,
@@ -178,21 +196,32 @@ def load_expert_parallel_target(
     context.barrier()
 
     if expert_layout == "modulelist":
-        model = AutoModelForCausalLM.from_pretrained(
-            str(model_path),
-            config=config,
-            dtype=_resolve_dtype(dtype),
-            trust_remote_code=trust_remote_code,
-            local_files_only=local_files_only,
-            device_map={"": context.device},
-        ).eval()
-        patched_blocks = install_modulelist_expert_parallel(
-            model,
-            num_experts=plan.num_experts,
-            ep_rank=context.rank,
-            ep_size=context.world_size,
-            process_group=context.device_mesh.get_group(),
-        )
+        # Loading all routed experts on the NPU first can OOM before EP starts.
+        with _cpu_load_slot():
+            LOGGER.info("EP rank %d: staging ModuleList verifier on CPU", context.rank)
+            model = AutoModelForCausalLM.from_pretrained(
+                str(model_path),
+                config=config,
+                dtype=_resolve_dtype(dtype),
+                trust_remote_code=trust_remote_code,
+                local_files_only=local_files_only,
+                device_map={"": "cpu"},
+            ).eval()
+            patched_blocks = install_modulelist_expert_parallel(
+                model,
+                num_experts=plan.num_experts,
+                ep_rank=context.rank,
+                ep_size=context.world_size,
+                process_group=context.device_mesh.get_group(),
+            )
+            LOGGER.info(
+                "EP rank %d: moving verifier with %d/%d experts per block to %s",
+                context.rank,
+                plan.num_experts // context.world_size,
+                plan.num_experts,
+                context.device,
+            )
+            model.to(context.device)
         model._dspark_ep_implementation = "custom_modulelist"
         if context.is_primary:
             LOGGER.info(

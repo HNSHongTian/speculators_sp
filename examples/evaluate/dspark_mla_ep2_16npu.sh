@@ -31,6 +31,9 @@ done
 
 mkdir -p "$OUTPUT_ROOT"
 mkdir "$OUTPUT_ROOT/logs"
+# All local workers share one CPU staging slot. Evaluation remains parallel.
+export DSPARK_EP_LOAD_LOCK="$(mktemp "${TMPDIR:-/tmp}/dspark_ep_load.XXXXXXXX")"
+trap 'rm -f -- "$DSPARK_EP_LOAD_LOCK"' EXIT
 echo "Results: $OUTPUT_ROOT"
 pids=()
 trap 'trap - INT TERM; for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done; wait || true; exit 130' INT TERM
